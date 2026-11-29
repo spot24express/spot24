@@ -1,3 +1,4 @@
+import { useEffect, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useDocumentTitle } from '@/shared/hooks/useDocumentTitle';
 import { SpeedDivider } from '@/shared/components/brand/Logo';
@@ -6,6 +7,7 @@ import { EmptyState, ErrorState } from '@/shared/components/ui/States';
 import { Button } from '@/shared/components/ui/Button';
 import { useCategories, useProductList } from '../hooks/useCatalog';
 import { dedupePorId } from '@/shared/lib/tiempos';
+import { precargarFotos } from '@/shared/lib/precargaFotos';
 import { branchRootId, hasSubcategories, isTopLevel, subcategoriesOf } from '@/shared/lib/categoryTree';
 import { estiloCascada } from '@/shared/lib/cascada';
 import { ordenarPorPrecio, type TipoOrden } from '../lib/orden';
@@ -99,6 +101,21 @@ export default function CatalogPage() {
   // 5.111 · orden por precio en cliente: recalcula sobre TODO lo cargado, así
   // «Cargar más» va acomodando el orden solo. Sin ?orden= queda tal cual.
   const visibles = ordenarPorPrecio(items, orden);
+
+  // 5.164 · PRECARGA ANTICIPADA DE PORTADAS: mientras las tarjetas renderizan,
+  // las fotos ya entran al cache del SW por un canal propio (4 a la vez,
+  // portadas primero). En iPhone —donde el lazy de WebKit arranca la descarga
+  // tarde y «Cargar más» goteaba— esta es la diferencia entre goteo y fotos al
+  // instante; en Android/PC no cambia nada visible. El canal deduplica, salta
+  // lo que ya está en cache y jamás lanza (ver shared/lib/precargaFotos):
+  // si una descarga falla, la tarjeta la pide por su cuenta, como siempre.
+  const portadas = useMemo(
+    () => visibles.map((p) => p.images.filter(Boolean)[0] ?? ''),
+    [visibles],
+  );
+  useEffect(() => {
+    void precargarFotos(portadas);
+  }, [portadas]);
   // 5.111 · la cascada escalona SOLO la primera tanda (la que llega con la
   // consulta inicial); las tarjetas de «Cargar más» entran con fundido seco
   // (escalón 0) para que nadie espere medio segundo tras el toque.

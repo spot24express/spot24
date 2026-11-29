@@ -11,6 +11,7 @@ import { getProductsByIds } from '../services/catalog.service';
 import { curarRecientes, debeCargarMasPaginas } from '../lib/vitrina';
 import { isTopLevel } from '@/shared/lib/categoryTree';
 import { alFallarFotoCon, FOTO_LOCAL } from '@/shared/lib/imgFallback';
+import { precargarFotos } from '@/shared/lib/precargaFotos';
 import { CategoryCard } from '../components/CategoryCard';
 import { ProductCard } from '../components/ProductCard';
 import { SearchBar } from '../components/SearchBar';
@@ -58,6 +59,9 @@ interface Slide {
   alt: string;
   caption?: string;
 }
+
+/** Portada de un producto (primera foto no vacía) — mismo criterio que ProductCard. */
+const portadaDe = (p: Product): string => p.images.filter(Boolean)[0] ?? '';
 
 /** 5.108 · Datos para «Compartir la app» desde el héroe (decisión del dueño:
  *  vive DENTRO del héroe, arriba a la derecha — la barra superior del
@@ -195,6 +199,25 @@ export default function HomePage() {
     promos && promos.length > 0
       ? promos.map((p, i) => ({ key: `${p.imageUrl}-${i}`, src: p.imageUrl, alt: p.title, caption: p.title }))
       : BANNER.map((b) => ({ key: b.src, src: b.src, alt: b.alt }));
+
+  // 5.164 · PRECARGA ANTICIPADA EN EL HOME: portadas de «Vuelve a comprar»,
+  // «Los más pedidos» y «Recién llegados» + fotos del carrusel «Visítanos»
+  // entran al cache del SW apenas llegan los datos, ANTES de que el cliente
+  // llegue a la sección. Canal paralelo que deduplica, salta lo ya cacheado
+  // y jamás lanza (ver shared/lib/precargaFotos): en iPhone mata el goteo;
+  // en Android/PC no cambia nada visible.
+  const portadasHome = useMemo(
+    () => [
+      ...(repurchase ?? []).map(portadaDe),
+      ...(topSellers ?? []).map(portadaDe),
+      ...curados.map(portadaDe),
+      ...(promos ?? []).map((p) => p.imageUrl),
+    ],
+    [repurchase, topSellers, curados, promos],
+  );
+  useEffect(() => {
+    void precargarFotos(portadasHome);
+  }, [portadasHome]);
 
   return (
     <div className="spot-container py-8">

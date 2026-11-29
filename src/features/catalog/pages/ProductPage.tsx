@@ -18,6 +18,7 @@ import { useBcvRate } from '@/shared/hooks/useBcvRate';
 import { formatBs, usdToBs } from '@/shared/lib/format';
 import { cleanProductName } from '@/shared/lib/display';
 import { alFallarFoto } from '@/shared/lib/imgFallback';
+import { precargarFotos } from '@/shared/lib/precargaFotos';
 import { VOICE } from '@/shared/constants/brand';
 import { BotonCompartir } from '@/shared/components/ui/BotonCompartir';
 import { TITULAR } from '@/features/legal/datos';
@@ -77,6 +78,25 @@ export default function ProductPage() {
   // Relacionados: misma categoría (hook activo antes de los early-returns).
   const { data: relatedData } = useRelated(product ?? undefined);
   const related = relatedData ?? [];
+
+  // 5.164 · PRECARGA ANTICIPADA EN LA FICHA: la galería (≤6 fotos) y las
+  // portadas de relacionados entran al cache del SW apenas llega el producto,
+  // ANTES de que el cliente deslice el carrusel o baje a relacionados — el
+  // lazy de WebKit en iPhone arrancaba tarde y las fotos de la ficha goteaban.
+  // Canal paralelo que deduplica, salta lo ya cacheado y jamás lanza
+  // (ver shared/lib/precargaFotos): si una descarga falla, el <img> la pide
+  // por su cuenta, como siempre.
+  const galleryUrls = useMemo(
+    () => (product?.images ?? []).filter(Boolean).slice(0, 6),
+    [product],
+  );
+  const portadasRelacionadas = useMemo(
+    () => (relatedData ?? []).map((p) => p.images.filter(Boolean)[0] ?? ''),
+    [relatedData],
+  );
+  useEffect(() => {
+    void precargarFotos([...galleryUrls, ...portadasRelacionadas]);
+  }, [galleryUrls, portadasRelacionadas]);
 
   // Categoría para el breadcrumb: desde Firestore (la misma lista de la tienda).
   const { data: categories } = useCategories();

@@ -21,6 +21,12 @@
  * credenciales reales y vitest las cargaría en import.meta.env. Sin esto,
  * el caso «modo demo» rompería en desarrollo por culpa del .env, no del código.
  *
+ * MARGEN DE 20 s POR CASO (5.164): importar el bundle Firebase es la
+ * operación más pesada de la suite y en una máquina ocupada (antivirus,
+ * indexación de Windows, otros procesos) el default de vitest (5 s) dio
+ * un timeout FALSO (el caso pasó siempre y sin cambios de código).
+ * El test no cambió: solo el margen.
+ *
  * Si un paste futuro borra la cadena de 5.160, este test se rompe y avisa.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -55,7 +61,7 @@ describe('5.160 · firebase.ts: persistencia local + storage condicional', () =>
     for (const [k, v] of Object.entries(ENV_VACIO)) vi.stubEnv(k, v);
     const { loadFirebase } = await import('@/shared/lib/firebase');
     await expect(loadFirebase()).resolves.toBeNull();
-  });
+  }, 20000);
 
   it('con credenciales y SIN IndexedDB construye el bundle (caché en memoria) y storage queda null sin bucket', async () => {
     for (const [k, v] of Object.entries(ENV_CONFIGURADO)) vi.stubEnv(k, v);
@@ -66,7 +72,7 @@ describe('5.160 · firebase.ts: persistencia local + storage condicional', () =>
     expect(fb!.auth).toBeDefined();
     expect(fb!.app).toBeDefined();
     expect(fb!.storage).toBeNull(); // plan Lite: sin bucket, sin módulo de Storage
-  });
+  }, 20000);
 
   it('singleton intacto: la segunda llamada devuelve LA MISMA instancia (sin doble init ni vigías duplicados)', async () => {
     for (const [k, v] of Object.entries(ENV_CONFIGURADO)) vi.stubEnv(k, v);
@@ -74,12 +80,12 @@ describe('5.160 · firebase.ts: persistencia local + storage condicional', () =>
     const a = await loadFirebase();
     const b = await loadFirebase();
     expect(b).toBe(a);
-  });
+  }, 20000);
 
   it('guarda el contrato público: isFirebaseConfigured sigue exportado (capa demo depende de él)', async () => {
     for (const [k, v] of Object.entries(ENV_VACIO)) vi.stubEnv(k, v);
     const mod = await import('@/shared/lib/firebase');
     expect(typeof mod.isFirebaseConfigured).toBe('function');
     expect(mod.isFirebaseConfigured()).toBe(false); // llaves forzadas a vacío
-  });
+  }, 20000);
 });
