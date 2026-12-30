@@ -450,7 +450,23 @@ export async function coreApiConsulta(
   return await buscar(params, repo, tasa, ahoraMs);
 }
 
-/* ── buscar: puerto del motor 5.95 (código primero, ancla después) ── */
+/* ── buscar: puerto del motor 5.95 con la FUSIÓN 5.168 de la tienda ── */
+
+/**
+ * Fusión 5.168: los resultados por CÓDIGO van al frente y después los que
+ * casan por NOMBRE, sin duplicar (un producto puede casar por ambos caminos).
+ * Pura y genérica — espejo de fusionarResultados de la tienda (busqueda.ts).
+ */
+export function fusionarPorId<T extends { id: string }>(codigo: T[], nombre: T[]): T[] {
+  const vistos = new Set<string>();
+  const salida: T[] = [];
+  for (const p of [...codigo, ...nombre]) {
+    if (vistos.has(p.id)) continue;
+    vistos.add(p.id);
+    salida.push(p);
+  }
+  return salida;
+}
 
 async function buscar(
   params: ParamsConsulta,
@@ -461,38 +477,49 @@ async function buscar(
   const categorias = await repo.categorias();
   const topeDoc = params.limiteBusqueda + 2;
 
-  // 1) CÓDIGO: prefijo exacto sobre `code` (los clientes pegan códigos/EAN).
+  // 1) CÓDIGO (5.95): prefijo tal cual + pelado. Va AL FRENTE de la fusión:
+  //    el trabajador/agente que pega un código quiere su producto a la cabeza.
+  //    5.168: ya NO corta — se reúnen los dos términos sin duplicar.
+  const enCodigo: DocProductoApi[] = [];
   for (const termino of terminosDeCodigo(params.q)) {
     const docs = await repo.buscarPorPrefijoCodigo(termino, topeDoc);
-    const activos = docs.filter((d) => d.active);
-    if (activos.length > 0) {
-      const proyectados = activos
-        .filter((d) => pasaFiltrosApi(d, categorias.get(d.categoryId), params))
-        .slice(0, params.limiteBusqueda)
-        .map((d) => proyectarProducto(d, d.basePriceUsd, categorias.get(d.categoryId), tasa));
-      if (proyectados.length > 0) {
-        return respuesta('buscar', proyectados, { total: proyectados.length, hayMas: false, cursor: null, tasa, ts: ahoraMs });
-      }
-    }
+    enCodigo.push(
+      ...docs
+        .filter((d) => d.active)
+        .filter((d) => pasaFiltrosApi(d, categorias.get(d.categoryId), params)),
+    );
   }
 
-  // 2) NOMBRE: ancla más larga + exigencia de las demás palabras en código.
+  // 2) NOMBRE (5.95): ancla más larga + exigencia de las demás palabras en código.
+  //    5.168: corre SIEMPRE que haya ancla, aunque el código haya casado —
+  //    buscar «forro» debe traer también los FORRO CUERO cuyo código no
+  //    empieza por FORRO (bug del corto-circuito corregido).
   const ancla = anclaDe(params.q);
+  let enAncla: DocProductoApi[] = [];
   if (ancla) {
     const topeAncla = Math.max(ANCLA_TOPE_MIN, params.limiteBusqueda * 3);
     const docs = await repo.buscarPorAncla(ancla, topeAncla);
     const tokens = tokensDe(params.q);
-    const proyectados = docs
+    enAncla = docs
       .filter((d) => d.active)
       .filter((d) => pasaTodosLosTokens(d, tokens))
-      .filter((d) => pasaFiltrosApi(d, categorias.get(d.categoryId), params))
-      .slice(0, params.limiteBusqueda)
-      .map((d) => proyectarProducto(d, d.basePriceUsd, categorias.get(d.categoryId), tasa));
-    return respuesta('buscar', proyectados, { total: proyectados.length, hayMas: false, cursor: null, tasa, ts: ahoraMs });
+      .filter((d) => pasaFiltrosApi(d, categorias.get(d.categoryId), params));
   }
 
-  // q de <3 letras y sin código: la tienda tampoco puede buscar eso.
-  throw new HttpsError('invalid-argument', 'Escribe al menos 3 letras del nombre o el código del producto.');
+  // 3) FUSIÓN 5.168 + tope del integrador (hayMas false: puede repetir con
+  //    limite=20, el máximo — ver LEEME).
+  const fusion = fusionarPorId(enCodigo, enAncla);
+  const proyectados = fusion
+    .slice(0, params.limiteBusqueda)
+    .map((d) => proyectarProducto(d, d.basePriceUsd, categorias.get(d.categoryId), tasa));
+
+  // q de <3 letras y sin código: la tienda tampoco puede buscar eso
+  // (5.168: con la fusión el corto-circuito ya no esconde este camino).
+  if (!ancla && fusion.length === 0) {
+    throw new HttpsError('invalid-argument', 'Escribe al menos 3 letras del nombre o el código del producto.');
+  }
+
+  return respuesta('buscar', proyectados, { total: proyectados.length, hayMas: false, cursor: null, tasa, ts: ahoraMs });
 }
 
 function pasaFiltrosApi(

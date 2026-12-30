@@ -11,9 +11,20 @@ import {
 import { loadFirebase } from '@/shared/lib/firebase';
 import { logger } from '@/shared/lib/logger';
 import { normalizeCategoryList } from '@/shared/lib/categoryTree';
-import { aMillis } from '@/shared/lib/tiempos';
+import { aMillis, dedupePorId } from '@/shared/lib/tiempos';
 import {
-  anclaDe, pasaFiltros, pasaTodosLosTokens, terminosDeCodigo, tokensDe,
+  anclaDe,
+  decideHasMore,
+  decodeCursorOffset,
+  encodeCursorOffset,
+  fusionarResultados,
+  MARGEN_INACTIVOS_ANCLA,
+  pasaFiltros,
+  pasaTodosLosTokens,
+  siguienteOffset,
+  terminosDeCodigo,
+  tokensDe,
+  TOPE_FUENTE_BUSQUEDA,
 } from '../lib/busqueda';
 import { consultaSoloActivos } from '../lib/listado';
 import type { CatalogQuery, Product } from '../types';
@@ -66,6 +77,9 @@ async function buildProductsQuery(
   q: CatalogQuery,
   base: Query<DocumentData>,
   fb: NonNullable<Awaited<ReturnType<typeof loadFirebase>>>,
+  // 5.168 · tope EXPLÍCITO: la búsqueda fusionada pide ventanas que crecen
+  // con la página (offset + pageSize + 1) y no caben en el clamp del listado.
+  limite: number,
 ): Promise<Query<DocumentData>> {
   const clauses: Parameters<typeof query>[1][] = [];
   // categoryIds (varios ids con `in`) queda como soporte GENÉRICO de la API:
@@ -92,7 +106,7 @@ async function buildProductsQuery(
     // 5.92e: cursor por snapshot (desempate por documento implícito) — ver clausulaCursor.
     if (c) clauses.push(await clausulaCursor(fb, c));
   }
-  clauses.push(fbLimit(Math.min(q.pageSize, PAGE_SIZE_MAX)));
+  clauses.push(fbLimit(Math.max(1, limite)));
   return query(base, ...clauses);
 }
 
@@ -179,44 +193,167 @@ export async function countByCategory(categoryId: string, extraIds: string[] = [
  * 5.95 · Búsqueda por CÓDIGO (prefijo): «ES800033», «es-800033» o «es800».
  * Consulta de rango sobre `code` SIN orderBy (índice automático de un campo;
  * un orderBy en otro campo exigiría un índice compuesto que no existe — el
- * orden se resuelve aquí). Si el término parece código y hay coincidencias,
- * ES el resultado: búsqueda precisa de los trabajadores. Respeta los filtros
- * activos (categoría, stock, precio) filtrando en código.
+ * orden se resuelve aquí). Respeta los filtros activos (categoría, stock,
+ * precio) filtrando en código.
+ *
+ * 5.168 · Ya NO decide el resultado final (eso lo hace la fusión de
+ * listadoBusqueda) y ya NO corta al primer término con coincidencias: reúne
+ * los dos términos (tal cual + pelado) sin duplicar, con tope explícito y
+ * devolviendo el conteo RAW de Firestore para el hasMore conservador.
+ *
+ * 5.168b · El orden de salida es el DEL ÍNDICE (code ASC) y DEBE serlo: la
+ * paginación por offset re-consulta con ventanas que crecen (13 → 25 → …) y
+ * la página 1 solo es prefijo de la página 2 si la secuencia NO se reordena
+ * en el medio. Ver el comentario del return (bug «forro»: reordenar por
+ * createdAt reshuffleaba cada página → repetidos y productos ocultos).
  */
-const TOPE_CODIGO = 24;
 async function buscarPorCodigo(
   fb: NonNullable<Awaited<ReturnType<typeof loadFirebase>>>,
   term: string,
   filtros: CatalogQuery,
-  pageSize: number,
-): Promise<Product[]> {
+  tope: number,
+): Promise<{ items: Product[]; raw: number }> {
+  let raw = 0;
+  const recogidos: Product[] = [];
   for (const t of terminosDeCodigo(term)) {
     try {
       const snap = await getDocs(query(
         collection(fb.db, PRODUCTS),
         where('code', '>=', t),
         where('code', '<=', `${t}\uf8ff`),
-        fbLimit(TOPE_CODIGO),
+        fbLimit(tope),
       ));
-      const items = snap.docs
-        .map((d) => mapProduct(d.id, d.data()))
-        .filter((p) => p.active && pasaFiltros(p, filtros))
-        .sort((a, b) => b.createdAt - a.createdAt)
-        .slice(0, pageSize);
-      if (items.length) return items;
+      raw = Math.max(raw, snap.docs.length);
+      recogidos.push(
+        ...snap.docs
+          .map((d) => mapProduct(d.id, d.data()))
+          .filter((p) => p.active && pasaFiltros(p, filtros)),
+      );
     } catch (e) {
       // Caída al camino por tokens: jamás debe romper la búsqueda normal.
       logger.warn('búsqueda por código falló', e);
     }
   }
-  return [];
+  return {
+    // 5.168b · SIN reordenar. La ventana de Firestore (rango code ASC, sin
+    // orderBy, limit tope) es PREFIJO de la ventana siguiente (tope crece
+    // 13 → 25 → …); reordenar por createdAt aquí —como en la primera versión
+    // de 5.168— cambiaba la secuencia entre páginas: la página 2 repetía
+    // items de la 1 y los más nuevos del prefijo jamás se mostraban (el dueño
+    // veía 17 de 20 forros tras agotar «Cargar más»). La API del agente nunca
+    // reordenó su camino código — por eso ella sí entregó los 20 limpios.
+    // El orden visible queda: coincidencias por código en orden alfabético de
+    // código (mismo orden que la API) + los de nombre al final por fecha.
+    items: dedupePorId(recogidos),
+    raw,
+  };
+}
+
+/**
+ * 5.168 · Ancla de NOMBRE con tope explícito y conteo RAW. Misma consulta de
+ * siempre (array-contains + filtros EN la consulta + orderBy createdAt desc —
+ * ver buildProductsQuery), pero sin el límite del listado: la fusión pide
+ * ventanas que crecen con la página.
+ */
+async function buscarPorAnclaTienda(
+  fb: NonNullable<Awaited<ReturnType<typeof loadFirebase>>>,
+  filtros: CatalogQuery,
+  tokens: string[],
+  tope: number,
+): Promise<{ items: Product[]; raw: number }> {
+  const base = collection(fb.db, PRODUCTS);
+  const snap = await getDocs(await buildProductsQuery({ ...filtros, cursor: undefined }, base, fb, tope));
+  const docs = snap.docs;
+  let items = docs.map((d) => mapProduct(d.id, d.data())).filter((p) => p.active);
+  if (tokens.length > 1) items = items.filter((p) => pasaTodosLosTokens(p, tokens));
+  return { items, raw: docs.length };
+}
+
+/**
+ * 5.168 · BÚSQUEDA FUSIONADA: CÓDIGO (prefijo) y NOMBRE (ancla) combinados.
+ *
+ * El bug: 5.95 cortaba la búsqueda cuando el código casaba («forro» → 17
+ * productos con código FORRO… → 12 mostrados, sin «Cargar más», y los 3
+ * FORRO CUERO —que solo casan por nombre— jamás aparecían).
+ *
+ * Ahora: dos consultas → fusión sin duplicados (código al frente) → página
+ * por OFFSET REAL en código sobre la lista fusionada (5.168c: el cursor solo
+ * avanza lo MOSTRADO — las ventanas de Firestore traen inactivos que el filtro
+ * en código descarta y saltar pageSize completo enterraba items: «forro»
+ * terminaba en 18 de 20 y «aceite» en 16 de 42 tras agotar «Cargar más»).
+ * 5.168c · CÓDIGO SIEMPRE completo (tope fijo): la fusión de la página 1 es
+ * prefijo de la página 2 — sin repetidos ni huecos. ANCLA con tope creciente
+ * + margen de inactivos: las páginas llegan llenas y «Cargar más» convergen
+ * en pocas páginas. hasMore (5.168c): quedan items por mostrar O el ancla
+ * llegó a su tope crudo Y aún puede crecer (patrón 5.149).
+ * Costo de lecturas por página: código = docs que EXISTEN en el rango (techo
+ * 120) + ancla = docs con el token (techo offset+pageSize+1+30) — el limit
+ * nunca lee de más.
+ */
+async function listadoBusqueda(
+  fb: NonNullable<Awaited<ReturnType<typeof loadFirebase>>>,
+  q: CatalogQuery,
+  pageSize: number,
+): Promise<Page<Product>> {
+  const term = q.q ?? '';
+  // 5.168c · offset del cursor, blindado a 2×tope (el cursor lo genera este
+  // mismo código: off-0..240; basura ajena → 0 por decodeCursorOffset).
+  const offset = Math.min(decodeCursorOffset(q.cursor), TOPE_FUENTE_BUSQUEDA * 2);
+
+  // 1) CÓDIGO con tope FIJO (completo): la fusión de la página 1 queda como
+  //    PREFIJO de la fusión de cualquier página siguiente — requisito del
+  //    paginado por offset (sin repetidos ni huecos entre páginas). Si el
+  //    tope creciera página a página, los código nuevos se insertaban en
+  //    medio de lo ya mostrado (bug de la rev A en otra forma). Lecturas
+  //    reales = docs que EXISTEN en el rango: el limit es techo, no meta.
+  const porCodigo = await buscarPorCodigo(fb, term, q, TOPE_FUENTE_BUSQUEDA);
+
+  // 2) NOMBRE: ancla + resto de palabras exigidas en código. Sin ancla (todas
+  //    las palabras <3 letras) la búsqueda por nombre no aporta nada.
+  //    5.168c · tope creciente + MARGEN de inactivos: la ventana de Firestore
+  //    trae inactivos que el filtro en código descarta y sin margen las
+  //    páginas salen medio vacías («forro» pág 1 traía 4 activos de 13).
+  const tokens = tokensDe(term);
+  const ancla = anclaDe(term);
+  let porAncla: Product[] = [];
+  let rawAncla = 0;
+  if (ancla) {
+    const topeAncla = Math.min(offset + pageSize + 1 + MARGEN_INACTIVOS_ANCLA, TOPE_FUENTE_BUSQUEDA);
+    const r = await buscarPorAnclaTienda(fb, { ...q, q: ancla }, tokens, topeAncla);
+    porAncla = r.items;
+    rawAncla = r.raw;
+
+    // 3) FUSIÓN + ventana por offset REAL.
+    const fusion = fusionarResultados(porCodigo.items, porAncla);
+    const items = fusion.slice(offset, offset + pageSize);
+    const siguiente = siguienteOffset(offset, items.length);
+    const hasMore = decideHasMore(fusion.length, offset, items.length, rawAncla, topeAncla);
+    return {
+      items,
+      cursor: hasMore ? encodeCursorOffset(siguiente) : null,
+      hasMore,
+    };
+  }
+
+  // Sin ancla: solo el camino de código, misma ventana por offset real.
+  const fusion = fusionarResultados(porCodigo.items, []);
+  const items = fusion.slice(offset, offset + pageSize);
+  const siguiente = siguienteOffset(offset, items.length);
+  const hasMore = fusion.length > siguiente;
+  return {
+    items,
+    cursor: hasMore ? encodeCursorOffset(siguiente) : null,
+    hasMore,
+  };
 }
 
 /**
  * Página por cursor (default 12, máximo 48).
- * 5.95 · Con término de búsqueda: 1º CÓDIGO (prefijo — si hay coincidencias,
- * página final sin cursor); si no, NOMBRE con el token más largo como ancla
- * y el resto de las palabras exigidas en código (paginación intacta).
+ * 5.95 · Con término de búsqueda: CÓDIGO (prefijo) y NOMBRE (ancla + resto de
+ * palabras exigidas en código).
+ * 5.168 · SIN el corto-circuito de 5.95: código y nombre se FUSIONAN (código
+ * al frente, sin duplicados) y la búsqueda pagina por offset con «Cargar más»
+ * real — ver listadoBusqueda. Sin término: listado de siempre, cursor snapshot.
  */
 export async function listProducts(q: CatalogQuery): Promise<Page<Product>> {
   const pageSize = Math.min(Math.max(q.pageSize || 12, 1), PAGE_SIZE_MAX);
@@ -224,27 +361,16 @@ export async function listProducts(q: CatalogQuery): Promise<Page<Product>> {
   const fb = await loadFirebase();
   if (!fb) return { items: [], cursor: null, hasMore: false };
 
-  if (q.q) {
-    const porCodigo = await buscarPorCodigo(fb, q.q, q, pageSize);
-    if (porCodigo.length) return { items: porCodigo, cursor: null, hasMore: false };
-  }
-
-  const tokens = q.q ? tokensDe(q.q) : [];
-  const ancla = q.q ? anclaDe(q.q) : null;
-  // Término sin ancla posible (todas las palabras < 3 letras y sin parecerse
-  // a un código): mismo resultado que antes — página vacía, no un listado suelto.
-  if (q.q && !ancla) return { items: [], cursor: null, hasMore: false };
+  // 5.168 · Con término de búsqueda: FUSIÓN código + nombre con paginación
+  // propia por offset (antes: corto-circuito por código que ocultaba resultados).
+  if (q.q) return await listadoBusqueda(fb, q, pageSize);
 
   const base = collection(fb.db, PRODUCTS);
-  const snap = await getDocs(await buildProductsQuery({ ...q, pageSize, q: ancla ?? undefined }, base, fb));
+  const snap = await getDocs(await buildProductsQuery({ ...q, pageSize }, base, fb, pageSize));
   const docs = snap.docs;
   // El catálogo público solo muestra activos (se filtra en código para no exigir
   // índices compuestos nuevos; la paginación por cursor no se ve afectada).
-  let items = docs.map((d) => mapProduct(d.id, d.data())).filter((p) => p.active);
-  // Varias palabras: además del ancla (garantizada por el índice), exigen las
-  // demás dentro de la página leída. El cursor sigue sobre los docs crudos:
-  // sin huecos, sin repeticiones.
-  if (tokens.length > 1) items = items.filter((p) => pasaTodosLosTokens(p, tokens));
+  const items = docs.map((d) => mapProduct(d.id, d.data())).filter((p) => p.active);
   const last = docs[docs.length - 1];
   return {
     items,

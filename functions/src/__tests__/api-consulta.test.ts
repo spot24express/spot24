@@ -22,6 +22,7 @@ import {
   decodificarCursor,
   decidirPresupuesto,
   estimarLecturas,
+  fusionarPorId,
   handleProductos,
   pasaTodosLosTokens,
   parsearParams,
@@ -114,6 +115,31 @@ const CORREA_AGOTADA = producto('P5', {
 });
 
 const PRODUCTOS = [DENSO, JABON, TRIS, FILTRO_INACTIVO, CORREA_AGOTADA];
+
+/* Escenario 5.168 (bug «forro» de producción): un producto cuyo CÓDIGO
+ * empieza por el término buscado y otro que SOLO casa por nombre. */
+const FORRO_COD = producto('F1', {
+  code: 'FORROSINT',
+  name: 'FORRO VOLANTE SINTETICO NEGRO',
+  brand: 'GM',
+  categoryId: 'cat-autopartes',
+  basePriceUsd: 7.5,
+  stockTotal: 4,
+  searchTerms: ['forro', 'volante', 'sintetico', 'negro'],
+  slug: 'forro-volante-sintetico-negro',
+  createdAt: 2000,
+});
+const FORRO_NOMBRE = producto('F2', {
+  code: 'FCUERO03',
+  name: 'FORRO CUERO NEGRO COSTURA ROJA',
+  brand: 'GM',
+  categoryId: 'cat-autopartes',
+  basePriceUsd: 16.5,
+  stockTotal: 2,
+  searchTerms: ['forro', 'cuero', 'negro', 'costura', 'roja'],
+  slug: 'forro-cuero-negro-costura-roja',
+  createdAt: 1500,
+});
 
 const VARIANTES: Record<string, DocVarianteApi[]> = {
   P1: [{ id: 'V1', sku: '9091901247', name: 'BUJIA PUNTA IRIDIUM DENSO', priceUsd: 3.6, stock: 10, active: true }],
@@ -227,6 +253,13 @@ describe('ayudantes de búsqueda (puerto 5.95)', () => {
     expect(categoriaCoincide('cat-cuidado', 'Cuidado Personal', 'cuidado personal')).toBe(true);
     expect(categoriaCoincide('cat-snacks', 'Snacks', 'Autopartes')).toBe(false);
     expect(categoriaCoincide('cat-snacks', 'Snacks', '')).toBe(true); // sin filtro
+  });
+  it('fusionarPorId (5.168): código al frente, nombre después, sin duplicados', () => {
+    // FORRO_COD está en ambos caminos → entra UNA vez, por el de código.
+    expect(fusionarPorId([FORRO_COD, FORRO_COD], [])).toHaveLength(1);
+    expect(fusionarPorId([FORRO_COD], [FORRO_COD, FORRO_NOMBRE])).toEqual([FORRO_COD, FORRO_NOMBRE]);
+    expect(fusionarPorId([], [])).toEqual([]);
+    expect(fusionarPorId([], [FORRO_NOMBRE])).toEqual([FORRO_NOMBRE]);
   });
 });
 
@@ -541,5 +574,41 @@ describe('coreApiConsulta', () => {
     expect(r.meta.hayMas).toBe(false);
     expect(r.meta.tasaBcv).toBe(947.4);
     expect(r.productos?.[0]!.nombre).toContain('DENSO');
+  });
+
+  it('5.168 · fusión: código al frente y TAMBIÉN el que solo casa por nombre', async () => {
+    // El bug de producción: con el corto-circuito de 5.95, q=forro devolvía
+    // SOLO FORRO_COD (casó por código) y FORRO_NOMBRE jamás aparecía.
+    const repo: RepoConsulta = {
+      ...repoFalso(),
+      async buscarPorPrefijoCodigo(prefijo, tope) {
+        return [FORRO_COD, FORRO_NOMBRE].filter((d) => (d.code ?? '').startsWith(prefijo)).slice(0, tope);
+      },
+      async buscarPorAncla(ancla, tope) {
+        return [FORRO_COD, FORRO_NOMBRE].filter((d) => d.searchTerms.includes(ancla)).slice(0, tope);
+      },
+    };
+    const r = await coreApiConsulta(parsearParams({ q: 'forro', limite: '20' }), repo, 1);
+    const codigos = r.productos!.map((p) => p.codigo);
+    expect(codigos).toEqual(['FORROSINT', 'FCUERO03']); // ambos, código primero
+    expect(r.meta.hayMas).toBe(false);
+  });
+
+  it('5.168 · fusión con varias palabras: solo pasan las que llevan TODAS', async () => {
+    const repo: RepoConsulta = {
+      ...repoFalso(),
+      async buscarPorPrefijoCodigo(prefijo, tope) {
+        return [FORRO_COD, FORRO_NOMBRE].filter((d) => (d.code ?? '').startsWith(prefijo)).slice(0, tope);
+      },
+      async buscarPorAncla(ancla, tope) {
+        return [FORRO_COD, FORRO_NOMBRE].filter((d) => d.searchTerms.includes(ancla)).slice(0, tope);
+      },
+    };
+    // «forro volante»: sin código que empiece así, ancla = «volante» (la más
+    // larga) → FORRO_COD pasa (lleva forro y volante); FORRO_NOMBRE no lleva
+    // «volante» → fuera. El dedup de la fusión quedó probado en el test anterior.
+    const r = await coreApiConsulta(parsearParams({ q: 'forro volante', limite: '20' }), repo, 1);
+    const codigos = r.productos!.map((p) => p.codigo);
+    expect(codigos).toEqual(['FORROSINT']);
   });
 });

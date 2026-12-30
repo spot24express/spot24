@@ -88,3 +88,93 @@ export function pasaFiltros(p: Product, f: CatalogQuery): boolean {
   if (f.maxPriceUsd !== undefined && p.basePriceUsd > f.maxPriceUsd) return false;
   return true;
 }
+
+/* ────────────────── 5.168 · Fusión de la búsqueda: código + nombre ──────────────────
+ * Bug corregido: desde 5.95, si el término casaba por CÓDIGO la búsqueda se
+ * CORTABA ahí («if (porCodigo.length) return …; hasMore: false»). Con el
+ * catálogo real eso ocultaba resultados en 25 búsquedas: «forro» mostraba 12
+ * de 20 (17 productos tienen código que empieza por FORRO; los 3 FORRO CUERO
+ * solo casan por nombre) y SIN «Cargar más». Ahora código y nombre se
+ * combinan, sin duplicados y con paginación propia por offset. */
+
+/** Tope de seguridad por fuente (código / ancla) en la búsqueda fusionada. */
+export const TOPE_FUENTE_BUSQUEDA = 120;
+
+/**
+ * 5.168c · Margen de INACTIVOS que se suma al tope del ancla en cada página.
+ * Entre los docs que Firestore entrega (array-contains, sin filtro active —
+ * exige índice compuesto que no existe) hay inactivos que el filtro en código
+ * descarta: sin margen cada página entrega menos de pageSize y «Cargar más»
+ * se dispara muchas veces (el dueño lo vio: «aceite» pedía 17 clics).
+ * Lecturas reales: min(docs con el token, tope) — el margen nunca lee de más.
+ */
+export const MARGEN_INACTIVOS_ANCLA = 30;
+
+/**
+ * 5.168c · Offset REAL para el cursor: solo lo que se MOSTRÓ. La ventana de
+ * Firestore trae inactivos que el filtro en código descarta, así que una página
+ * puede entregar menos de pageSize; si el cursor saltara offset+pageSize
+ * completo, los items que quedaban después del hueco se perdían para siempre
+ * («forro» terminaba en 18 de 20 y «aceite» en 16 de 42 con «Cargar más»
+ * agotado). Con el offset real la página siguiente retoma EXACTAMENTE donde
+ * quedó la pantalla: cero huecos y cero repetidos.
+ */
+export function siguienteOffset(offset: number, entregados: number): number {
+  return offset + Math.max(0, Math.floor(entregados));
+}
+
+/**
+ * 5.168c · «Cargar más»: quedan items por mostrar O la fuente del ancla llegó
+ * a su tope crudo y AÚN puede crecer (raw >= tope con tope < topeMax — activos
+ * ocultos tras inactivos, patrón 5.149). Con el tope ya clampado a topeMax la
+ * fuente no puede aportar más: corta de una vez y jamás hay «Cargar más»
+ * infinito con páginas vacías.
+ */
+export function decideHasMore(
+  fusionTotal: number,
+  offset: number,
+  entregados: number,
+  rawAncla: number,
+  topeAncla: number,
+  topeMax = TOPE_FUENTE_BUSQUEDA,
+): boolean {
+  const fin = offset + Math.max(0, Math.floor(entregados));
+  if (fusionTotal > fin) return true;
+  return rawAncla >= topeAncla && topeAncla < topeMax;
+}
+
+/**
+ * Cursor de la búsqueda fusionada: offset en código («off-24»).
+ * NUNCA choca con el cursor del listado «createdAt|id» en base64: el
+ * decodeCursor del servicio usa atob y con «off-24» lanza → null; y aquí el
+ * formato ^off-\d+$ no matchea base64 de ese estilo. Dos mundos separados.
+ */
+export function encodeCursorOffset(offset: number): string {
+  return `off-${Math.max(0, Math.floor(offset))}`;
+}
+
+/** null / basura / cursor del listado → 0 (primera página). Puro. */
+export function decodeCursorOffset(cursor: string | null | undefined): number {
+  const m = /^off-(\d+)$/.exec(cursor ?? '');
+  return m ? Number(m[1]) : 0;
+}
+
+/**
+ * Fusión 5.168: los resultados por CÓDIGO van al frente (precisión del
+ * trabajador que pega un código: su producto encabeza) y después los que
+ * casan por NOMBRE, sin duplicar: un producto cuyo código empieza por el
+ * término Y cuyo nombre lo lleva solo entra una vez (el de código).
+ * Cada lista llega ya filtrada y ordenada; se conserva el orden interno.
+ * Pura y genérica: la usa la tienda (Product) y es el patrón que replica la
+ * API del agente (fusionarPorId en apiConsulta.ts).
+ */
+export function fusionarResultados<T extends { id: string }>(codigo: T[], nombre: T[]): T[] {
+  const vistos = new Set<string>();
+  const salida: T[] = [];
+  for (const p of [...codigo, ...nombre]) {
+    if (vistos.has(p.id)) continue;
+    vistos.add(p.id);
+    salida.push(p);
+  }
+  return salida;
+}
