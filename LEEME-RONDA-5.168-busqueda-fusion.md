@@ -85,7 +85,7 @@ npm run build
 Terminal 1: `netlify dev`. Terminal 2 (la API NO cambió en esta rev — verificación opcional):
 
 ```powershell
-$KEY = "ZTWo4CWQt0A4Fqi984FRIHw8LeFYFgGbx-Z5pJvqn2k"
+$KEY = "pega-aqui-tu-API_CONSULTA_KEY"
 curl.exe -s -H "x-api-key: $KEY" "http://localhost:8888/.netlify/functions/productos?q=forro&limite=20"
 curl.exe -s -H "x-api-key: $KEY" "http://localhost:8888/.netlify/functions/productos?q=9091901247"
 ```
